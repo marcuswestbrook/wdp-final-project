@@ -2,7 +2,7 @@
 
 **TL;DR:** I chose **Project 2: Redis-Like Key-Value Server**. I am building a Python HTTP service that stores text by key, then extending it with automatic routing across multiple nodes and replication for node failures.
 
-**Stage:** C tier complete. B tier in progress.
+**Stage:** C and B tiers complete.
 
 ## What I am building
 
@@ -53,6 +53,7 @@ flowchart TD
 | DELETE an existing / absent key | 204 / 404 |
 | Unsupported HTTP method | 405 |
 | Missing key or PUT body | 400 |
+| GET `/_admin/keys` | 200 with the node address, count, and local keys |
 
 The server stores UTF-8 strings up to 1 MiB and rejects empty PUT bodies. Successful PUT and GET requests return a JSON object with the key and value. Successful DELETE requests return an empty body. Data disappears when the server stops.
 
@@ -100,7 +101,27 @@ py ring.py --config nodes_4.json --report
 
 `GET /_admin/keys` returns the node address, key count, and sorted snapshot of local keys as JSON. For the ordinary key `_admin/keys`, the client encodes the slash and sends `/_admin%2Fkeys`.
 
-Cluster client routing, the multi-process demo, seeding, migration, and the hashing write-up are pending.
+Run the complete demo to start three server processes, seed 300 keys, add the fourth server, and verify every migrated or retained value. The demo stops its servers on exit.
+
+```shell
+py -m demos.cluster
+```
+
+For a manual run, start `server.py --port PORT` in separate terminals for ports 7101, 7102, and 7103. Seed the old cluster and try a routed read.
+
+```shell
+py seed.py --config nodes_3.json
+py client.py --config nodes_3.json get key-0
+```
+
+Pause writes and deletes, then start a fourth server on port 7104. Keep the original three servers running and migrate before switching client configurations.
+
+```shell
+py migrate.py --old nodes_3.json --new nodes_4.json
+py client.py --config nodes_4.json get key-0
+```
+
+See [Consistent hashing and migration](docs/hashing.md) for the ownership calculation and migration procedure.
 
 ---
 
