@@ -2,7 +2,7 @@
 
 **TL;DR:** I chose **Project 2: Redis-Like Key-Value Server**. I am building a Python HTTP service that stores text by key, then extending it with automatic routing across multiple nodes and replication for node failures.
 
-**Stage:** C-tier
+**Stage:** C tier complete. B tier in progress.
 
 ## What I am building
 
@@ -54,22 +54,22 @@ flowchart TD
 | Unsupported HTTP method | 405 |
 | Missing key or PUT body | 400 |
 
-I plan to store UTF-8 strings and reject empty PUT bodies. Data disappears when the server stops. Optional JSON response wrappers must preserve the stored string value and be explained in the API contract.
+The server stores UTF-8 strings up to 1 MiB and rejects empty PUT bodies. Successful PUT and GET requests return a JSON object with the key and value. Successful DELETE requests return an empty body. Data disappears when the server stops.
 
 ### Work checklist
 
-- [ ] Implement the locked dictionary.
-- [ ] Implement and validate the HTTP operations.
-- [ ] Return 405 for unsupported methods, including methods without a handler.
-- [ ] Start the server using a command-line port.
-- [ ] Add CLI put/get/delete commands with finite request timeouts.
-- [ ] Test distinct-key concurrency and read every value back.
-- [ ] Test concurrent writes to one new key: exactly one creation response, then replacements.
-- [ ] Verify startup and client commands from a clean environment.
+- [x] Implement the locked dictionary.
+- [x] Implement and validate the HTTP operations.
+- [x] Return 405 for unsupported methods, including methods without a handler.
+- [x] Start the server using a command-line port.
+- [x] Add CLI put/get/delete commands with finite request timeouts.
+- [x] Test distinct-key concurrency and read every value back.
+- [x] Test concurrent writes to one new key: exactly one creation response, then replacements.
+- [x] Verify startup and client commands from a clean environment.
 
-### Planned commands
+### Run and test a single node
 
-These are the interface I intend to implement; they do not run from this documentation package. On Windows I will use `py`; on Linux/macOS, replace it with `python3`.
+On Windows, use `py`. On Linux or macOS, use `python3`.
 
 ```shell
 py server.py --port 7101
@@ -85,13 +85,22 @@ py -m unittest discover -s tests -p "test_*.py"
 py -m tests.race_test
 ```
 
-The intended test layout includes `tests/__init__.py`. Tests will start and stop their own nodes on available ports rather than rely on leftover server state.
+The API and race tests start and stop their own nodes on available ports.
 
 ---
 
-## B tier — coming soon
+## B tier — consistent hashing
 
-I will add a stable hashing ring and a configuration file describing three storage nodes. The client will automatically select the correct node. A migration script will show old and new owners and copy only affected keys when a fourth node joins. I will document the hashing algorithm in a one-page explanation.
+`nodes_3.json` defines three local nodes on ports 7101 through 7103. `nodes_4.json` adds a fourth on port 7104. The ring hashes each node's stable ID and each key with SHA-1. A key belongs to the first node clockwise at or after its hash position.
+
+```shell
+py ring.py --config nodes_3.json --report
+py ring.py --config nodes_4.json --report
+```
+
+`GET /_admin/keys` returns the node address, key count, and sorted snapshot of local keys as JSON. For the ordinary key `_admin/keys`, the client encodes the slash and sends `/_admin%2Fkeys`.
+
+Cluster client routing, the multi-process demo, seeding, migration, and the hashing write-up are pending.
 
 ---
 

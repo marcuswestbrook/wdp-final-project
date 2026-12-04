@@ -92,6 +92,11 @@ class KVHandler(BaseHTTPRequestHandler):
         self.send_json(201 if created else 200, {"key": key, "value": value})
 
     def do_GET(self):
+        if self.path.partition("?")[0] == "/_admin/keys":
+            keys = sorted(self.server.store.keys())
+            host, port = self.server.server_address
+            self.send_json(200, {"node": f"{host}:{port}", "count": len(keys), "keys": keys})
+            return
         key = self.read_key_or_error()
         if key is None:
             return

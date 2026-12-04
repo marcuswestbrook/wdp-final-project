@@ -84,6 +84,22 @@ class APITests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(raw)["key"], "name")
 
+    def test_admin_keys_lists_current_keys(self):
+        path = "/_admin/keys"
+        status, _, raw = self.raw("GET", path)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["keys"], [])
+        self.client.put("z", "value")
+        self.client.put("a/b", "another value")
+        self.client.put("_admin/keys", "ordinary key")
+        self.assertEqual(self.client.get("_admin/keys")[1]["value"], "ordinary key")
+        self.client.delete("z")
+        status, _, raw = self.raw("GET", path + "?unused=yes")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw), {
+            "node": f"127.0.0.1:{self.port}", "count": 2, "keys": ["_admin/keys", "a/b"],
+        })
+
     def test_cli(self):
         for command, expected in [(["put", "name", "Ada"], 201),
                                   (["get", "name"], 200),

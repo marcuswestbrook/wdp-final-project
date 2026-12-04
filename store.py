@@ -15,6 +15,10 @@ class KeyValueStore:
         with self._lock:
             return self._data.get(key)
 
+    def keys(self):
+        with self._lock:
+            return list(self._data)
+
     def delete(self, key):
         with self._lock:
             if key not in self._data:
