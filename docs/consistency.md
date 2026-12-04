@@ -1,0 +1,23 @@
+# Replication and consistency
+
+## What a result guarantees
+
+With two copies enabled, the client sends each write to the primary and the next distinct node clockwise. Storage nodes serve their own in-memory dictionaries. They never contact each other. Each node locks its dictionary operations, and each client request uses a socket timeout. A healthy replicated PUT reports `OK` after both owners acknowledge it. A DELETE reports `OK` when at least one owner removed the key and both confirm that it is absent, including when one responds with 404. If both say it was absent, the result is `NOT_FOUND`.
+
+I chose to accept a write with one acknowledgment and report `DEGRADED`. That keeps writes available during a single-owner outage and makes the missing acknowledgment visible to the caller. The CLI uses exit code 2 for a degraded operation so a script can distinguish it from an operation with full acknowledgments. Reporting `FAILED` whenever one owner misses a write would reduce availability while leaving the possibility that the other owner already applied it. Neither result rolls back a write already applied by a node.
+
+The client sends the two writes concurrently and collects both results. A delayed node therefore consumes one timeout interval during the write. Every attempt records the responding node and its HTTP status or error. A timeout means the client did not receive a response in time. The node might still apply the request, including after the client reports `FAILED` or retries. A connection refusal indicates that the connection could not be established, which is a different failure.
+
+GET starts with the primary. It tries the replica after a transport failure, timeout, or HTTP 5xx. A successful fallback returns the value with `DEGRADED`, and the CLI identifies it as a fallback. A 404 from the primary is final. That lets a reachable primary report an absent value even if the replica holds an older copy. If a fallback read itself returns 404, the result is `NOT_FOUND` based on the reachable replica. The failed primary's state is unknown.
+
+With both owners available and no overlapping writes, a read after a fully acknowledged PUT sees the written value, and a read after a fully acknowledged DELETE sees an absent key. Across failures, the client cannot promise read-your-writes consistency. For example, a PUT that only the replica acknowledged can be followed by a read of an older value from a reachable primary. Concurrent writers can also reach the two owners in different orders. Per-node locking serializes local operations and provides no common ordering across owners. There are no versions, delete tombstones, read repair, or automatic convergence.
+
+## What happens when a node returns
+
+A restarted server has an empty store. If it restarts as a key's primary, it can answer 404 while the replica still holds the value. Pause client traffic during restart and repair to avoid exposing this gap. Run `rebuild.py` with the unchanged membership config and the returning node's ID. It lists keys on the surviving nodes and copies a key only from its other configured owner and only when the returning node is a primary or replica for that key. It reads each copy back to verify the value. An interrupted rebuild can be retried when the copies already written still match their sources. A divergent target value or a target key with no surviving owner copy stops the rebuild.
+
+A node that loses connectivity or times out without restarting can retain stale values. If it missed a DELETE while the other owner removed the key, it may return the deleted value when it becomes reachable again or when a read falls back to it. If it missed a PUT, it may serve an older value. Rebuild assumes that the returning node is empty or contains matching copies from an earlier repair attempt. It cannot decide which divergent value is newer. Pause traffic and resolve conflicting or missing copies before returning the node to service. Rebuilding from a surviving owner that itself missed a DELETE can copy a stale value because the surviving store has no record of that delete.
+
+## What breaks when both owners are down
+
+If both owners are unreachable, no other node is assigned the key. A read fails after trying both, and a write with no acknowledgment reports `FAILED`. If the owners are temporarily unreachable, their copies may still exist and may disagree. If both processes lose their in-memory state, rebuild has no source and the value is lost. A write acknowledged by only one node can be lost even sooner if that node loses its state before the other owner receives the value. Two copies improve availability for a single-node outage under these conditions. They provide no persistent backup.

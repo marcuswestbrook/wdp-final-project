@@ -8,6 +8,8 @@ from ring import HashRing
 
 
 def migrate(old, new):
+    if old.replicas != 1 or new.replicas != 1:
+        raise ValueError("this migration script requires one copy per key")
     old_nodes, new_nodes = set(old.ring.nodes), set(new.ring.nodes)
     if len(old_nodes) != 3 or len(new_nodes) != 4 or not old_nodes < new_nodes:
         raise ValueError("the new config must add one node to the three existing nodes")
@@ -54,8 +56,8 @@ def main(argv=None):
     parser.add_argument("--new", default="nodes_4.json", help="four-node config")
     args = parser.parse_args(argv)
     try:
-        migrate(ClusterClient(HashRing.from_config(args.old)),
-                ClusterClient(HashRing.from_config(args.new)))
+        migrate(ClusterClient(HashRing.from_config(args.old), replicas=1),
+                ClusterClient(HashRing.from_config(args.new), replicas=1))
     except (NodeUnavailable, OSError, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

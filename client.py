@@ -1,15 +1,41 @@
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import http.client
 import json
 import socket
 import sys
 from urllib.parse import quote
 
-from ring import HashRing
+from ring import HashRing, Node
 
 
 class NodeUnavailable(Exception):
     """The server did not provide a valid response."""
+
+    def __init__(self, message, *, timed_out=False):
+        super().__init__(message)
+        self.timed_out = timed_out
+
+
+@dataclass(frozen=True)
+class Attempt:
+    node: Node
+    status: int | None = None
+    body: dict | None = None
+    error: str | None = None
+    timed_out: bool = False
+
+
+@dataclass(frozen=True)
+class Outcome:
+    status: str
+    attempts: tuple[Attempt, ...]
+    fallback: bool = False
+
+    @property
+    def exit_code(self):
+        return {"OK": 0, "DEGRADED": 2}.get(self.status, 1)
 
 
 class NodeClient:
@@ -30,7 +56,7 @@ class NodeClient:
             return response.status, json.loads(raw.decode("utf-8")) if raw else None
         except socket.timeout as exc:
             raise NodeUnavailable("%s:%d timed out; operation outcome may be unknown"
-                                  % (self.host, self.port)) from exc
+                                  % (self.host, self.port), timed_out=True) from exc
         except (OSError, http.client.HTTPException) as exc:
             raise NodeUnavailable("%s:%d unavailable: %s"
                                   % (self.host, self.port, exc)) from exc
@@ -58,25 +84,73 @@ class NodeClient:
 
 
 class ClusterClient:
-    def __init__(self, ring, timeout=2.0):
+    def __init__(self, ring, timeout=2.0, replicas=2):
+        if replicas not in (1, 2) or replicas > len(ring.nodes):
+            raise ValueError("replicas must be 1 or 2 and cannot exceed the node count")
         self.ring = ring
+        self.replicas = replicas
         self._clients = {node: NodeClient(node.host, node.port, timeout)
                          for node in ring.nodes}
 
     def client_for(self, node):
         return self._clients[node]
 
+    def _attempt(self, node, method, key, value=None):
+        try:
+            status, body = self.client_for(node).request(method, key, value)
+        except NodeUnavailable as exc:
+            return Attempt(node, error=str(exc), timed_out=exc.timed_out)
+        return Attempt(node, status, body)
+
+    def _write(self, method, key, value=None):
+        owners = self.ring.owners(key, self.replicas)
+        with ThreadPoolExecutor(max_workers=len(owners)) as pool:
+            pending = [pool.submit(self._attempt, node, method, key, value) for node in owners]
+            attempts = tuple(future.result() for future in pending)
+        statuses = [attempt.status for attempt in attempts]
+        if method == "DELETE":
+            if all(status == 404 for status in statuses):
+                return Outcome("NOT_FOUND", attempts)
+            if all(status in (204, 404) for status in statuses):
+                return Outcome("OK", attempts)
+            acknowledged = 204 in statuses
+        else:
+            if all(status in (200, 201) for status in statuses):
+                return Outcome("OK", attempts)
+            acknowledged = any(status in (200, 201) for status in statuses)
+        return Outcome("DEGRADED" if acknowledged else "FAILED", attempts)
+
     def put(self, key, value):
-        node = self.ring.primary(key)
-        return node, self.client_for(node).put(key, value)
+        return self._write("PUT", key, value)
 
     def get(self, key):
-        node = self.ring.primary(key)
-        return node, self.client_for(node).get(key)
+        primary, *replicas = self.ring.owners(key, self.replicas)
+        attempt = self._attempt(primary, "GET", key)
+        attempts = [attempt]
+        if replicas and (attempt.status is None or 500 <= attempt.status < 600):
+            attempt = self._attempt(replicas[0], "GET", key)
+            attempts.append(attempt)
+        fallback = len(attempts) > 1
+        if attempt.status == 200:
+            status = "DEGRADED" if fallback else "OK"
+        else:
+            status = "NOT_FOUND" if attempt.status == 404 else "FAILED"
+        return Outcome(status, tuple(attempts), fallback)
 
     def delete(self, key):
-        node = self.ring.primary(key)
-        return node, self.client_for(node).delete(key)
+        return self._write("DELETE", key)
+
+
+def print_outcome(outcome):
+    print(f"Outcome: {outcome.status} (fallback read: {'yes' if outcome.fallback else 'no'})")
+    for attempt in outcome.attempts:
+        if attempt.status is None:
+            reason = "TIMEOUT" if attempt.timed_out else "ERROR"
+            print(f"{attempt.node.node_id}: {reason}: {attempt.error}")
+        else:
+            print(f"{attempt.node.node_id}: HTTP {attempt.status}")
+            if attempt.body is not None:
+                print(json.dumps(attempt.body, ensure_ascii=False))
 
 
 def node_address(text):
@@ -95,6 +169,8 @@ def main(argv=None):
     membership = parser.add_mutually_exclusive_group()
     membership.add_argument("--node", type=node_address, default=("127.0.0.1", 7101))
     membership.add_argument("--config", help="route through the nodes in this membership JSON")
+    parser.add_argument("--replicas", type=int, choices=(1, 2),
+                        help="number of copies with --config (default: 2)")
     commands = parser.add_subparsers(dest="command", required=True)
     for command in ("put", "get", "delete"):
         sub = commands.add_parser(command)
@@ -102,12 +178,15 @@ def main(argv=None):
         if command == "put":
             sub.add_argument("value")
     args = parser.parse_args(argv)
-    node = None
+    if args.replicas is not None and args.config is None:
+        parser.error("--replicas requires --config")
     try:
         command_args = (args.key, args.value) if args.command == "put" else (args.key,)
         if args.config is not None:
-            client = ClusterClient(HashRing.from_config(args.config))
-            node, (status, body) = getattr(client, args.command)(*command_args)
+            client = ClusterClient(HashRing.from_config(args.config), replicas=args.replicas or 2)
+            outcome = getattr(client, args.command)(*command_args)
+            print_outcome(outcome)
+            return outcome.exit_code
         else:
             client = NodeClient(*args.node)
             status, body = getattr(client, args.command)(*command_args)
@@ -115,8 +194,6 @@ def main(argv=None):
         print("Error: %s" % exc, file=sys.stderr)
         return 1
     print("HTTP %d" % status)
-    if node is not None:
-        print(f"Node: {node.node_id} ({node.host}:{node.port})")
     if body is not None:
         print(json.dumps(body, ensure_ascii=False))
     return 0 if 200 <= status < 300 else 1

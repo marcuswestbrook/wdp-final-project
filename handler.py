@@ -1,5 +1,6 @@
 import json
 import socket
+import time
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import unquote, urlsplit
 
@@ -19,8 +20,13 @@ class KVHandler(BaseHTTPRequestHandler):
         raise AttributeError(name)
 
     def method_not_allowed(self):
+        self.pause()
         self.send_json(405, {"error": "method not allowed"},
                        {"Allow": "GET, PUT, DELETE"})
+
+    def pause(self):
+        if self.server.delay:
+            time.sleep(self.server.delay)
 
     def send_json(self, status, payload, headers=None):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -82,6 +88,7 @@ class KVHandler(BaseHTTPRequestHandler):
             return None
 
     def do_PUT(self):
+        self.pause()
         key = self.read_key_or_error()
         if key is None:
             return
@@ -92,6 +99,7 @@ class KVHandler(BaseHTTPRequestHandler):
         self.send_json(201 if created else 200, {"key": key, "value": value})
 
     def do_GET(self):
+        self.pause()
         if self.path.partition("?")[0] == "/_admin/keys":
             keys = sorted(self.server.store.keys())
             host, port = self.server.server_address
@@ -107,12 +115,16 @@ class KVHandler(BaseHTTPRequestHandler):
             self.send_json(200, {"key": key, "value": value})
 
     def do_DELETE(self):
+        self.pause()
         key = self.read_key_or_error()
         if key is None:
             return
         if self.server.store.delete(key):
-            self.send_response(204)
-            self.end_headers()
+            try:
+                self.send_response(204)
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, socket.timeout):
+                pass
         else:
             self.send_json(404, {"error": "key not found"})
 

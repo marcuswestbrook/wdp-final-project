@@ -2,7 +2,7 @@
 
 **TL;DR:** I chose **Project 2: Redis-Like Key-Value Server**. I am building a Python HTTP service that stores text by key, then extending it with automatic routing across multiple nodes and replication for node failures.
 
-**Stage:** C and B tiers complete.
+**Stage:** C, B, and A tiers complete.
 
 ## What I am building
 
@@ -109,22 +109,50 @@ py -m demos.cluster
 
 For a manual run, start `server.py --port PORT` in separate terminals for ports 7101, 7102, and 7103. Seed the old cluster and try a routed read.
 
+The B-tier seed and migration tools use one copy per key. Use `--replicas 1` for client commands against data created by these tools.
+
 ```shell
 py seed.py --config nodes_3.json
-py client.py --config nodes_3.json get key-0
+py client.py --config nodes_3.json --replicas 1 get key-0
 ```
 
 Pause writes and deletes, then start a fourth server on port 7104. Keep the original three servers running and migrate before switching client configurations.
 
 ```shell
 py migrate.py --old nodes_3.json --new nodes_4.json
-py client.py --config nodes_4.json get key-0
+py client.py --config nodes_4.json --replicas 1 get key-0
 ```
 
 See [Consistent hashing and migration](docs/hashing.md) for the ownership calculation and migration procedure.
 
 ---
 
-## A tier — coming soon
+## A tier — replication and failover
 
-I will store each key on its primary and the next distinct node clockwise. The client will attempt writes to both, fall back to a replica when the primary is unavailable, and use timeouts. A failure demo and a 1–2-page analysis will explain partial writes, stale nodes, and losing both copies.
+With `--config`, the client defaults to two copies per key. It sends PUT and DELETE requests to both owners in parallel. A single acknowledgment yields `DEGRADED`. GET tries the replica if the primary is unreachable, times out, or returns a server error. A primary 404 ends the read.
+
+```shell
+py -m demos.demo_failover
+```
+
+The demo starts three server processes, kills the primary for its sample keys mid-run, and continues reading and writing. It restarts the empty node, shows a primary 404, rebuilds the node, and verifies reads through the restored primary.
+
+To run commands manually, start the three servers in separate terminals as in B tier. For a timeout simulation, start one server with `--delay 5`. Each client request has a two-second socket timeout by default. Use `ring.py --report` to inspect membership and the client output to see which owners handled a key.
+
+```shell
+py client.py --config nodes_3.json put name ada
+py client.py --config nodes_3.json get name
+py client.py --config nodes_3.json delete name
+```
+
+The CLI prints each contacted node, its HTTP response or error, and whether a fallback read occurred. Exit codes are 0 for `OK`, 2 for `DEGRADED`, and 1 for `FAILED` or `NOT_FOUND`.
+
+The same HTTP routes serve both tiers. PUT and DELETE operate on one node per HTTP request. GET reads one node, and `GET /_admin/keys` provides the local inventory for migration and rebuild.
+
+Pause traffic while restarting and rebuilding a node. After it restarts, run the following with the ID of the returning node and the cluster's current config.
+
+```shell
+py rebuild.py --config nodes_3.json --node kv-node-1
+```
+
+See [Replication and consistency](docs/consistency.md) for the write policy, repair procedure, and failure cases.

@@ -6,9 +6,10 @@ from server import make_server
 
 
 @contextmanager
-def running_node(store=None):
-    server = make_server(0, store=store, quiet=True)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+def running_node(store=None, delay=0):
+    server = make_server(0, store=store, quiet=True, delay=delay)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05},
+                              daemon=True)
     thread.start()
     try:
         yield server.server_port

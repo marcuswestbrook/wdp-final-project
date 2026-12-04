@@ -39,7 +39,7 @@ def running_process(node):
             else:
                 raise RuntimeError(f"{node.node_id} did not start within five seconds")
             print(f"Started {node.node_id} on {node.host}:{node.port} (PID {process.pid})")
-            yield
+            yield process
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -57,8 +57,8 @@ def main(argv=None):
     if args.count < 1:
         parser.error("--count must be positive")
 
-    old = ClusterClient(HashRing.from_config(ROOT / "nodes_3.json"))
-    new = ClusterClient(HashRing.from_config(ROOT / "nodes_4.json"))
+    old = ClusterClient(HashRing.from_config(ROOT / "nodes_3.json"), replicas=1)
+    new = ClusterClient(HashRing.from_config(ROOT / "nodes_4.json"), replicas=1)
     joining_node, = set(new.ring.nodes) - set(old.ring.nodes)
     try:
         with ExitStack() as processes:
@@ -70,10 +70,10 @@ def main(argv=None):
 
             expected_new_keys = set()
             for key, value in samples(args.count):
-                node, response = new.get(key)
-                if response != (200, {"key": key, "value": value}):
-                    raise RuntimeError(f"four-node read failed for {key!r} on {node.node_id}")
-                if node == joining_node:
+                attempt, = new.get(key).attempts
+                if attempt.status != 200 or attempt.body != {"key": key, "value": value}:
+                    raise RuntimeError(f"four-node read failed for {key!r} on {attempt.node.node_id}")
+                if attempt.node == joining_node:
                     expected_new_keys.add(key)
             if set(new.client_for(joining_node).list_keys()) != expected_new_keys:
                 raise RuntimeError("the fourth node does not contain exactly its assigned keys")
