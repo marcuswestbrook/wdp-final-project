@@ -16,7 +16,7 @@ The project is built in three cumulative tiers, each adding to the one before:
 | B | Three nodes, automatic consistent-hash routing, and controlled migration when a fourth joins. |
 | A | Two copies per key, replica reads during primary failure, and documented failure behavior. |
 
-## Quick start for grading
+## Quick start
 
 **Requirements:** Python 3.10 or newer. There are no third-party packages to install. On Windows, run the commands as written with `py`. On Linux or macOS, replace `py` with `python3`.
 
