@@ -98,6 +98,7 @@ class APITests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(raw), {
             "node": f"127.0.0.1:{self.port}", "count": 2, "keys": ["_admin/keys", "a/b"],
+            "recovering": False,
         })
 
     def test_cli(self):
@@ -122,6 +123,21 @@ class APITests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("Error:", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
+
+
+class RecoveringNodeTests(unittest.TestCase):
+    def test_reads_return_503_until_marked_ready(self):
+        with running_node(recovering=True) as port:
+            client = NodeClient("127.0.0.1", port)
+            repair = NodeClient("127.0.0.1", port, repair=True)
+            self.assertEqual(client.put("name", "Ada")[0], 201)
+            self.assertEqual(client.get("name")[0], 503)
+            self.assertEqual(client.get("absent")[0], 503)
+            self.assertEqual(repair.get("name"), (200, {"key": "name", "value": "Ada"}))
+            self.assertEqual(client.list_keys(), ["name"])
+            repair.mark_ready()
+            self.assertEqual(client.get("name")[0], 200)
+            self.assertEqual(client.get("absent")[0], 404)
 
 
 if __name__ == "__main__":

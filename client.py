@@ -1,3 +1,5 @@
+"""Send PUT, GET, and DELETE to one node (--node) or route them through a cluster (--config)."""
+
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -39,8 +41,10 @@ class Outcome:
 
 
 class NodeClient:
-    def __init__(self, host, port, timeout=2.0):
+    def __init__(self, host, port, timeout=2.0, repair=False):
         self.host, self.port, self.timeout = host, port, timeout
+        # Repair clients may read from a node that is still recovering.
+        self.headers = {"X-KV-Repair": "1"} if repair else {}
 
     def request(self, method, key, value=None):
         return self._request_path(method, "/" + quote(key, safe=""), value)
@@ -50,7 +54,7 @@ class NodeClient:
         connection = http.client.HTTPConnection(self.host, self.port,
                                                 timeout=self.timeout)
         try:
-            connection.request(method, path, body=body)
+            connection.request(method, path, body=body, headers=self.headers)
             response = connection.getresponse()
             raw = response.read()
             return response.status, json.loads(raw.decode("utf-8")) if raw else None
@@ -82,6 +86,11 @@ class NodeClient:
             raise NodeUnavailable(f"{self.host}:{self.port} returned an invalid key listing (HTTP {status})")
         return keys
 
+    def mark_ready(self):
+        status, _ = self._request_path("POST", "/_admin/ready")
+        if status != 200:
+            raise NodeUnavailable(f"{self.host}:{self.port} did not leave recovery (HTTP {status})")
+
 
 class ClusterClient:
     def __init__(self, ring, timeout=2.0, replicas=2):
@@ -89,11 +98,15 @@ class ClusterClient:
             raise ValueError("replicas must be 1 or 2 and cannot exceed the node count")
         self.ring = ring
         self.replicas = replicas
+        self.timeout = timeout
         self._clients = {node: NodeClient(node.host, node.port, timeout)
                          for node in ring.nodes}
 
     def client_for(self, node):
         return self._clients[node]
+
+    def repair_client_for(self, node):
+        return NodeClient(node.host, node.port, self.timeout, repair=True)
 
     def _attempt(self, node, method, key, value=None):
         try:

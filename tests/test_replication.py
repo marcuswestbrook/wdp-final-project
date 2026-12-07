@@ -1,22 +1,25 @@
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
+import io
 from time import monotonic
 import unittest
 from unittest.mock import patch
 
 from client import ClusterClient
 from handler import KVHandler
+from migrate import migrate
 from rebuild import rebuild
 from ring import HashRing, Node
 from tests.support import running_node
 
 
 class ReplicationTests(unittest.TestCase):
-    def cluster(self, *delays, timeout=0.5):
+    def cluster(self, *delays, timeout=0.5, recovering=()):
         with ExitStack() as startup:
             nodes = {}
             for index, delay in enumerate(delays):
                 stop = startup.enter_context(ExitStack())
-                port = stop.enter_context(running_node(delay=delay))
+                port = stop.enter_context(running_node(delay=delay,
+                                                       recovering=index in recovering))
                 nodes[Node(f"node-{index}", "127.0.0.1", port)] = stop
             self.addCleanup(startup.pop_all().close)
         return ClusterClient(HashRing(nodes), timeout=timeout), nodes
@@ -103,9 +106,70 @@ class ReplicationTests(unittest.TestCase):
         self.assertEqual(result.status, "NOT_FOUND")
         self.assertFalse(result.fallback)
         self.assertEqual(len(result.attempts), 1)
-        self.assertEqual(rebuild(cluster, target.node_id), 2)
-        self.assertEqual(rebuild(cluster, target.node_id), 0)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(rebuild(cluster, target.node_id), 2)
+            self.assertEqual(rebuild(cluster, target.node_id), 0)
         for key in keys_by_role.values():
             self.assertEqual(cluster.client_for(target).get(key)[1]["value"], "value")
             self.assertEqual(cluster.delete(key).status, "OK")
             self.assertEqual(cluster.delete(key).status, "NOT_FOUND")
+
+    def test_recovering_primary_falls_back_until_rebuilt(self):
+        cluster, _ = self.cluster(0, 0, 0, recovering={0})
+        target = next(node for node in cluster.ring.nodes if node.node_id == "node-0")
+        key = next(f"key-{i}" for i in range(200) if cluster.ring.primary(f"key-{i}") == target)
+        replica = cluster.ring.owners(key, 2)[1]
+        self.assertEqual(cluster.client_for(replica).put(key, "value")[0], 201)
+        result = cluster.get(key)
+        self.assertEqual(result.status, "DEGRADED")
+        self.assertTrue(result.fallback)
+        self.assertEqual([attempt.status for attempt in result.attempts], [503, 200])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(rebuild(cluster, target.node_id), 1)
+        result = cluster.get(key)
+        self.assertEqual((result.status, result.fallback), ("OK", False))
+
+
+class MigrationTests(unittest.TestCase):
+    def run_migration(self, copies):
+        with ExitStack() as stack:
+            nodes = [Node(f"node-{i}", "127.0.0.1", stack.enter_context(running_node()))
+                     for i in range(4)]
+            old = ClusterClient(HashRing(nodes[:3]), replicas=copies)
+            new = ClusterClient(HashRing(nodes), replicas=copies)
+            joining = nodes[3]
+            keys = [f"key-{i}" for i in range(200)]
+            for key in keys:
+                self.assertEqual(old.put(key, key).status, "OK")
+            with redirect_stdout(io.StringIO()) as output:
+                copied = migrate(old, new)
+            expected = {key for key in keys if joining in new.ring.owners(key, copies)}
+            self.assertTrue(expected)
+            self.assertEqual(copied, len(expected))
+            self.assertEqual(set(new.client_for(joining).list_keys()), expected)
+            for key in keys:
+                result = new.get(key)
+                self.assertEqual((result.status, result.attempts[-1].body["value"]), ("OK", key))
+                for owner in new.ring.owners(key, copies):
+                    self.assertEqual(new.client_for(owner).get(key)[0], 200)
+            self.assertIn("Before", output.getvalue())
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(migrate(old, new), 0)
+
+    def test_migration_with_one_copy(self):
+        self.run_migration(1)
+
+    def test_migration_moves_primary_and_replica_copies(self):
+        self.run_migration(2)
+
+    def test_migration_stops_when_old_copies_disagree(self):
+        with ExitStack() as stack:
+            nodes = [Node(f"node-{i}", "127.0.0.1", stack.enter_context(running_node()))
+                     for i in range(4)]
+            old = ClusterClient(HashRing(nodes[:3]))
+            new = ClusterClient(HashRing(nodes))
+            primary, replica = old.ring.owners("key", 2)
+            old.client_for(primary).put("key", "new")
+            old.client_for(replica).put("key", "old")
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "disagree"):
+                migrate(old, new)

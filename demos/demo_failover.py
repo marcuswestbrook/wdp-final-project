@@ -40,8 +40,11 @@ def main():
                 check(f"PUT {new}", cluster.put(new, new), "DEGRADED")
                 check(f"GET {new}", cluster.get(new), "DEGRADED", fallback=True, value=new)
 
-            stack.enter_context(running_process(victim))
-            check(f"GET {keys[0]} before rebuild", cluster.get(keys[0]), "NOT_FOUND")
+            # A restarted node is empty, so it starts in recovery mode: it answers
+            # key reads with 503 and the client keeps falling back to the replica.
+            stack.enter_context(running_process(victim, "--recovering"))
+            check(f"GET {keys[0]} while {victim.node_id} recovers", cluster.get(keys[0]),
+                  "DEGRADED", fallback=True, value=keys[0])
             rebuild(cluster, victim.node_id)
             for key in keys:
                 check(f"GET {key} after rebuild", cluster.get(key), "OK", value=key)

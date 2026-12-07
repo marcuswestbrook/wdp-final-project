@@ -26,7 +26,7 @@ def rebuild(cluster, target_id):
 
     if inventories[target] - sources.keys():
         raise RuntimeError(f"{target_id} contains keys with no surviving owner copy")
-    destination = cluster.client_for(target)
+    destination = cluster.repair_client_for(target)
     copied = 0
     for key, other in sources.items():
         status, body = cluster.client_for(other).get(key)
@@ -40,7 +40,9 @@ def rebuild(cluster, target_id):
         if status not in (200, 201) or destination.get(key) != (200, body):
             raise RuntimeError(f"could not verify {key!r} on {target_id}")
         copied += 1
-    print(f"{target_id}: {copied} copied and verified, {len(sources) - copied} already present")
+    destination.mark_ready()
+    print(f"{target_id}: {copied} copied and verified, {len(sources) - copied} already present; "
+          "now serving reads")
     return copied
 
 

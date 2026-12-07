@@ -1,3 +1,5 @@
+"""HTTP request handling for one key-value node."""
+
 import json
 import socket
 import time
@@ -19,10 +21,12 @@ class KVHandler(BaseHTTPRequestHandler):
             return self.method_not_allowed
         raise AttributeError(name)
 
+    def is_repair_request(self):
+        return self.headers.get("X-KV-Repair") == "1"
+
     def method_not_allowed(self):
         self.pause()
-        self.send_json(405, {"error": "method not allowed"},
-                       {"Allow": "GET, PUT, DELETE"})
+        self.method_not_allowed_now()
 
     def pause(self):
         if self.server.delay:
@@ -103,16 +107,33 @@ class KVHandler(BaseHTTPRequestHandler):
         if self.path.partition("?")[0] == "/_admin/keys":
             keys = sorted(self.server.store.keys())
             host, port = self.server.server_address
-            self.send_json(200, {"node": f"{host}:{port}", "count": len(keys), "keys": keys})
+            self.send_json(200, {"node": f"{host}:{port}", "count": len(keys), "keys": keys,
+                                 "recovering": self.server.recovering.is_set()})
             return
         key = self.read_key_or_error()
         if key is None:
+            return
+        if self.server.recovering.is_set() and not self.is_repair_request():
+            # An empty restarted node must not answer 404 for keys its replica holds.
+            self.send_json(503, {"error": "node is recovering; read from the replica"})
             return
         value = self.server.store.get(key)
         if value is None:
             self.send_json(404, {"error": "key not found"})
         else:
             self.send_json(200, {"key": key, "value": value})
+
+    def do_POST(self):
+        self.pause()
+        if self.path.partition("?")[0] != "/_admin/ready":
+            self.method_not_allowed_now()
+            return
+        self.server.recovering.clear()
+        self.send_json(200, {"recovering": False})
+
+    def method_not_allowed_now(self):
+        self.send_json(405, {"error": "method not allowed"},
+                       {"Allow": "GET, PUT, DELETE"})
 
     def do_DELETE(self):
         self.pause()
